@@ -260,6 +260,24 @@ pub fn sync(list: &mut AppList, ticks: &[bool]) -> bool {
     changed
 }
 
+/// Sets the tick of each row `shown` names from `ticks`, in step, and reports whether anything
+/// changed — [`sync`] for a list view that holds only the rows a filter kept.
+///
+/// **A row the filter hides is not touched.** Filtering is looking, not choosing: a reader who
+/// ticks `billing`, then types `iden` to find `identity`, still has `billing` chosen.
+pub fn sync_shown(list: &mut AppList, shown: &[usize], ticks: &[bool]) -> bool {
+    let mut changed = false;
+    for (&at, ticked) in shown.iter().zip(ticks) {
+        if let Some(row) = list.rows.get_mut(at) {
+            if row.chosen != *ticked {
+                row.chosen = *ticked;
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 /// Whether one matcher is about the `app` label — `app="x"`, `app =~ "y"`, `app!="z"`.
 fn names_label(matcher: &str, label: &str) -> bool {
     let name: String = matcher
@@ -393,6 +411,35 @@ impl AppList {
     pub fn choose_all(&mut self, chosen: bool) {
         for row in &mut self.rows {
             row.chosen = chosen;
+        }
+    }
+
+    /// The rows `filter` keeps, by position, in the server's order: those whose name holds every
+    /// word of the filter, ignoring case. A blank filter keeps everything.
+    ///
+    /// **Words, not a pattern.** Someone narrowing several hundred service names types fragments —
+    /// `bill api` for `billing-api-worker` — and a regular expression would turn the `.` and `-`
+    /// that service names are full of into traps.
+    pub fn shown(&self, filter: &str) -> Vec<usize> {
+        let words: Vec<String> = filter.split_whitespace().map(str::to_lowercase).collect();
+        self.rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| {
+                let name = row.name.to_lowercase();
+                words.iter().all(|word| name.contains(word.as_str()))
+            })
+            .map(|(at, _)| at)
+            .collect()
+    }
+
+    /// Chooses, or unchooses, only the rows `shown` names — what *All* and *None* do while a filter
+    /// is typed, because "type a word, tick the lot" is the reason to filter at all.
+    pub fn choose_shown(&mut self, shown: &[usize], chosen: bool) {
+        for &at in shown {
+            if let Some(row) = self.rows.get_mut(at) {
+                row.chosen = chosen;
+            }
         }
     }
 }
@@ -998,6 +1045,84 @@ mod tests {
             !sync(&mut list, &[true, false, true]),
             "an unchanged read is reported as unchanged, so the dialog can skip its redraw"
         );
+    }
+
+    fn services() -> AppList {
+        let values: Vec<String> = [
+            "billing-api",
+            "Billing-Worker",
+            "identity",
+            "media-api",
+            "gateway",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        AppList::new(&values, &[])
+    }
+
+    /// The owner, 2026-11-27: *"when adding a remote tail, the list is really long, it would be
+    /// good to be able to type a search expression to filter the list."*
+    #[test]
+    fn a_filter_keeps_the_rows_holding_every_word_ignoring_case() {
+        let list = services();
+        assert_eq!(
+            list.shown(""),
+            [0, 1, 2, 3, 4],
+            "a blank filter keeps everything"
+        );
+        assert_eq!(list.shown("  "), [0, 1, 2, 3, 4]);
+        assert_eq!(list.shown("billing"), [0, 1]);
+        assert_eq!(list.shown("BILL"), [0, 1], "case does not matter");
+        assert_eq!(list.shown("api"), [0, 3]);
+        assert_eq!(list.shown("bill api"), [0], "every word must be there");
+        assert_eq!(list.shown("api bill"), [0], "in any order");
+        assert_eq!(list.shown("a.i"), Vec::<usize>::new(), "a dot is a dot");
+        assert_eq!(list.shown("nothing"), Vec::<usize>::new());
+    }
+
+    /// **Filtering is looking, not choosing.** The list view holds only the rows the filter kept, so
+    /// its ticks are read back against those rows, and a row it hides keeps its tick.
+    #[test]
+    fn a_row_the_filter_hides_keeps_its_choice() {
+        let mut list = services();
+        list.toggle(2);
+        let shown = list.shown("bill");
+        assert!(sync_shown(&mut list, &shown, &[false, true]));
+        assert_eq!(
+            list.chosen(),
+            ["Billing-Worker", "identity"],
+            "the ticks land on the rows shown, and identity, hidden, stays chosen"
+        );
+        assert!(
+            !sync_shown(&mut list, &shown, &[false, true]),
+            "an unchanged read is reported as unchanged"
+        );
+        assert!(
+            !sync_shown(&mut list, &shown, &[]),
+            "a list view not yet filled says nothing about any row"
+        );
+        assert_eq!(list.chosen(), ["Billing-Worker", "identity"]);
+        assert!(
+            !sync_shown(&mut list, &[99], &[true]),
+            "a stale index is ignored"
+        );
+    }
+
+    #[test]
+    fn all_and_none_act_on_the_rows_the_filter_shows() {
+        let mut list = services();
+        list.toggle(2);
+        let shown = list.shown("api");
+        list.choose_shown(&shown, true);
+        assert_eq!(list.chosen(), ["billing-api", "identity", "media-api"]);
+        list.choose_shown(&shown, false);
+        assert_eq!(
+            list.chosen(),
+            ["identity"],
+            "None clears only what is shown"
+        );
+        list.choose_shown(&[99], true);
+        assert_eq!(list.chosen(), ["identity"], "a stale index is ignored");
     }
     /// **The command the owner asked for, from the state it has to read.** A window showing several
     /// applications separates into one each; several windows of the same source interleave into

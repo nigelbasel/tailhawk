@@ -3512,6 +3512,7 @@ const ID_A_NONE: u16 = 242;
 const ID_A_SEPARATE: u16 = 243;
 const ID_A_COUNT: u16 = 244;
 const ID_A_SAVE: u16 = 245;
+const ID_A_FILTER: u16 = 246;
 
 /// A list view's checkbox state lives in the state image, not in a style bit.
 const LVIS_STATEIMAGEMASK: u32 = 0xF000;
@@ -3556,32 +3557,43 @@ fn apps_dialog_items() -> Vec<Item> {
             (7, 7, 300, 9),
             0,
         ),
+        // **The filter sits above what it filters, and filters as it is typed** — Windows' search
+        // box pattern, with no Search button to press. The owner, 2026-11-27: the list is "really
+        // long". The label comes first so its mnemonic lands on the box.
+        Item::new(Class::Static, "&Filter:", 0xFFFF, (7, 22, 30, 8), 0),
+        Item::new(
+            Class::Edit,
+            "",
+            ID_A_FILTER,
+            (40, 20, 213, 12),
+            WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
+        ),
         Item::new(
             Class::Named("SysListView32"),
             "",
             ID_A_LIST,
-            (7, 20, 246, 180),
+            (7, 36, 246, 164),
             WS_BORDER | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
         ),
         Item::new(
             Class::Button,
             "&All",
             ID_A_ALL,
-            (259, 20, 60, 14),
+            (259, 36, 60, 14),
             WS_TABSTOP,
         ),
         Item::new(
             Class::Button,
             "&None",
             ID_A_NONE,
-            (259, 38, 60, 14),
+            (259, 54, 60, 14),
             WS_TABSTOP,
         ),
         Item::new(
             Class::Button,
             "Sa&ve as entry",
             ID_A_SAVE,
-            (259, 56, 60, 14),
+            (259, 72, 60, 14),
             WS_TABSTOP,
         ),
         Item::new(Class::Static, "", ID_A_COUNT, (7, 204, 246, 9), 0),
@@ -3617,6 +3629,72 @@ thread_local! {
     /// pre-ticked application below it was read as unticked and turned off. A source already
     /// narrowed to two applications opened with nothing ticked at all.
     static APPS_QUIET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
+    /// Which of the model's rows the list view holds, in its order, as the filter last left it.
+    /// Row `i` of the list view is row `APPS_SHOWN[i]` of the model.
+    static APPS_SHOWN: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Refills the list view with the model's rows that `filter` keeps, ticked as the model has them.
+///
+/// **The rows are copied out of the model first**, for the reason `WM_INITDIALOG` gives: the fill
+/// re-enters `apps_proc` once per row, and must not do so while a `&mut` to the model is live.
+fn apps_fill(hdlg: HWND, filter: &str) {
+    let rows: Vec<(String, bool)> = {
+        let Some(data) = apps_state(hdlg) else {
+            return;
+        };
+        let data = unsafe { &*data };
+        let shown = data.list.shown(filter);
+        let rows = shown
+            .iter()
+            .map(|&at| {
+                let row = &data.list.rows()[at];
+                (row.name.clone(), row.chosen)
+            })
+            .collect();
+        APPS_SHOWN.with(|s| *s.borrow_mut() = shown);
+        rows
+    };
+    let Ok(list) = (unsafe { GetDlgItem(hdlg, i32::from(ID_A_LIST)) }) else {
+        return;
+    };
+    apps_quietly(|| unsafe {
+        SendMessageW(
+            list,
+            windows::Win32::UI::WindowsAndMessaging::WM_SETREDRAW,
+            WPARAM(0),
+            LPARAM(0),
+        );
+        SendMessageW(list, LVM_DELETEALLITEMS, WPARAM(0), LPARAM(0));
+        for (at, (name, chosen)) in rows.iter().enumerate() {
+            lv_row(list, at as i32, std::slice::from_ref(name));
+            lv_check(list, at as i32, *chosen);
+        }
+        // **Sized after every fill**, so the one column fills the list whether or not this many
+        // rows need a scrollbar — Explorer's single-column views leave no dead strip either.
+        SendMessageW(
+            list,
+            LVM_SETCOLUMNWIDTH,
+            WPARAM(0),
+            LPARAM(LVSCW_AUTOSIZE_USEHEADER),
+        );
+        SendMessageW(
+            list,
+            windows::Win32::UI::WindowsAndMessaging::WM_SETREDRAW,
+            WPARAM(1),
+            LPARAM(0),
+        );
+        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(list, None, true);
+    });
+}
+
+/// Whether the Enter that reached the default button was pressed in the filter box. **Enter there
+/// moves to the list rather than opening the tail**: someone who has just typed into a search box
+/// presses Enter out of habit, and that must not open whatever happened to be ticked.
+fn apps_enter_in_filter(hdlg: HWND) -> bool {
+    let focus = unsafe { GetFocus() };
+    unsafe { GetDlgItem(hdlg, i32::from(ID_A_FILTER)) }.is_ok_and(|filter| filter == focus)
 }
 
 /// Runs `write`, with every `LVN_ITEMCHANGED` it provokes marked as the dialog's own.
@@ -3673,10 +3751,13 @@ fn apps_read(hdlg: HWND, data: &mut AppsPick) {
     // has; asking about a row that does not exist gets zero back, which reads as unticked, which
     // turns off a choice the user made. `apps::sync` leaves anything the ticks do not cover.
     let items = unsafe { SendMessageW(list, LVM_GETITEMCOUNT, WPARAM(0), LPARAM(0)) }.0 as usize;
-    let ticks: Vec<bool> = (0..items.min(data.list.rows().len()))
-        .map(|at| lv_checked(list, at as i32))
-        .collect();
-    tailhawk_core::apps::sync(&mut data.list, &ticks);
+    APPS_SHOWN.with(|shown| {
+        let shown = shown.borrow();
+        let ticks: Vec<bool> = (0..items.min(shown.len()))
+            .map(|at| lv_checked(list, at as i32))
+            .collect();
+        tailhawk_core::apps::sync_shown(&mut data.list, &shown, &ticks);
+    });
 }
 
 /// The line under the list: how many are offered, how many are ticked, and — §6 — whether the
@@ -3687,6 +3768,8 @@ fn apps_count(hdlg: HWND, data: &AppsPick) {
         ID_A_COUNT,
         &apps_count_text(
             data.list.rows().len(),
+            (!dlg_text(hdlg, ID_A_FILTER).trim().is_empty())
+                .then(|| APPS_SHOWN.with(|s| s.borrow().len())),
             data.list.chosen().len(),
             data.list.cut(),
         ),
@@ -3699,9 +3782,10 @@ fn apps_count(hdlg: HWND, data: &AppsPick) {
 /// dialog.** It said "1 applications, 1 chosen" for a source offering one application — the same
 /// defect as the six the status bar had, in the one place a `SetDlgItemTextW` hid it from every
 /// sweep that looked at status-bar text.
-fn apps_count_text(offered: usize, chosen: usize, cut: bool) -> String {
+fn apps_count_text(offered: usize, shown: Option<usize>, chosen: usize, cut: bool) -> String {
+    let shown = shown.map(|n| format!(", {n} shown")).unwrap_or_default();
     let mut text = format!(
-        "{}, {chosen} chosen",
+        "{}{shown}, {chosen} chosen",
         crate::counted(offered as u64, "application")
     );
     if cut {
@@ -4015,17 +4099,6 @@ unsafe extern "system" fn apps_proc(hdlg: HWND, msg: u32, wparam: WPARAM, lparam
             unsafe {
                 SetWindowLongPtrW(hdlg, WINDOW_LONG_PTR_INDEX(DWLP_USER), lparam.0);
             }
-            // **The rows are copied out before anything is drawn.** Filling the list re-enters this
-            // procedure through `LVN_ITEMCHANGED`, and a `&mut` held across the fill would be
-            // aliased by the re-entry's own — the hazard `FORMAT_QUIET` documents at length.
-            let rows: Vec<(String, bool)> = {
-                let data = unsafe { &*(lparam.0 as *const AppsPick) };
-                data.list
-                    .rows()
-                    .iter()
-                    .map(|row| (row.name.clone(), row.chosen))
-                    .collect()
-            };
             if let Ok(list) = unsafe { GetDlgItem(hdlg, i32::from(ID_A_LIST)) } {
                 unsafe {
                     SendMessageW(
@@ -4038,22 +4111,9 @@ unsafe extern "system" fn apps_proc(hdlg: HWND, msg: u32, wparam: WPARAM, lparam
                 apps_quietly(|| {
                     lv_reset(list);
                     lv_column(list, 0, "Application", 220);
-                    for (at, (name, chosen)) in rows.iter().enumerate() {
-                        lv_row(list, at as i32, std::slice::from_ref(name));
-                        lv_check(list, at as i32, *chosen);
-                    }
-                    // The one column fills the list, so there is no dead strip beside the names
-                    // with a header divider over it. Explorer's single-column views do the same.
-                    unsafe {
-                        SendMessageW(
-                            list,
-                            LVM_SETCOLUMNWIDTH,
-                            WPARAM(0),
-                            LPARAM(LVSCW_AUTOSIZE_USEHEADER),
-                        );
-                    }
                 });
             }
+            apps_fill(hdlg, "");
             let data = unsafe { &mut *(lparam.0 as *mut AppsPick) };
             apps_count(hdlg, data);
             1
@@ -4074,6 +4134,16 @@ unsafe extern "system" fn apps_proc(hdlg: HWND, msg: u32, wparam: WPARAM, lparam
         }
         WM_COMMAND => {
             let id = (wparam.0 & 0xFFFF) as u16;
+            let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
+            if id == ID_A_FILTER {
+                if code == EN_CHANGE {
+                    apps_fill(hdlg, &dlg_text(hdlg, ID_A_FILTER));
+                    if let Some(data) = apps_state(hdlg) {
+                        apps_count(hdlg, unsafe { &*data });
+                    }
+                }
+                return 0;
+            }
             let Some(data) = apps_state(hdlg) else {
                 return 0;
             };
@@ -4081,16 +4151,22 @@ unsafe extern "system" fn apps_proc(hdlg: HWND, msg: u32, wparam: WPARAM, lparam
             match id {
                 ID_A_ALL | ID_A_NONE => {
                     let all = id == ID_A_ALL;
+                    let shown = APPS_SHOWN.with(|s| s.borrow().clone());
                     if let Ok(list) = unsafe { GetDlgItem(hdlg, i32::from(ID_A_LIST)) } {
-                        let rows = data.list.rows().len();
                         apps_quietly(|| {
-                            for at in 0..rows {
+                            for at in 0..shown.len() {
                                 lv_check(list, at as i32, all);
                             }
                         });
                     }
-                    data.list.choose_all(all);
+                    data.list.choose_shown(&shown, all);
                     apps_count(hdlg, data);
+                    1
+                }
+                1 if apps_enter_in_filter(hdlg) => {
+                    if let Ok(list) = unsafe { GetDlgItem(hdlg, i32::from(ID_A_LIST)) } {
+                        let _ = unsafe { SetFocus(list) };
+                    }
                     1
                 }
                 1 | ID_A_SEPARATE | ID_A_SAVE => {
@@ -9157,18 +9233,26 @@ mod tests {
     #[test]
     fn the_picker_counts_applications_in_the_number_there_are() {
         assert_eq!(
-            apps_count_text(1, 1, false),
+            apps_count_text(1, None, 1, false),
             "1 application, 1 chosen",
             "one of a thing, twice over"
         );
-        assert_eq!(apps_count_text(78, 2, false), "78 applications, 2 chosen");
         assert_eq!(
-            apps_count_text(0, 0, false),
+            apps_count_text(78, None, 2, false),
+            "78 applications, 2 chosen"
+        );
+        assert_eq!(
+            apps_count_text(0, None, 0, false),
             "0 applications, 0 chosen",
             "zero is plural in English"
         );
+        assert_eq!(
+            apps_count_text(78, Some(3), 5, false),
+            "78 applications, 3 shown, 5 chosen",
+            "a filter says how much it kept, and the choices it hides are still counted"
+        );
 
-        let cut = apps_count_text(tailhawk_core::apps::MAX_APPS, 1, true);
+        let cut = apps_count_text(tailhawk_core::apps::MAX_APPS, None, 1, true);
         assert!(
             cut.starts_with("512 applications, 1 chosen — the server offered more than 512"),
             "§6's disclosure survives, and the count still agrees: {cut}"

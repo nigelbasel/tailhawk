@@ -1,5 +1,23 @@
 # Handoff — resume here
 
+## ▶ Resume point — 2026-11-27, latest: the application picker filters as you type
+
+The owner, using Tailhawk heavily: *"when adding a remote tail, the list is really long, it would
+be good to be able to type a search expression to filter the list."* The list is the
+**Applications** picker behind *Choose…* on the tail editor (up to `MAX_APPS` = 512 values).
+
+- **Core** (`apps.rs`, tested, every mutation caught): `AppList::shown(filter)` keeps the rows
+  whose name holds every word, ignoring case (`bill api` finds `billing-api-worker`; a `.` is a
+  dot). `sync_shown` reads ticks back against the shown rows only, and `choose_shown` is All/None
+  over them — **a row the filter hides keeps its tick**, and the count line still counts it
+  (`78 applications, 3 shown, 5 chosen`).
+- **Dialog** (`dialog.rs`): a *Filter* box above the list, refilled on every `EN_CHANGE` through
+  `apps_fill` (redraw suspended, column re-fitted); `APPS_SHOWN` maps list-view rows to model rows.
+  **Enter in the filter box moves to the list** rather than opening the tail, because pressing
+  Enter after typing in a search box is habit.
+- **Not seen on screen yet** — no harness covers the Applications picker; worth a look on the
+  next deploy. Increment 1 of Go to source (below) is still next after this.
+
 ## ▶ Resume point — 2026-11-09, latest: Go to source, increment 1 core; the work moves machine
 
 **The work moved to the owner's other machine on 2026-11-09.** This repository is public, so it
